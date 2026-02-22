@@ -1,0 +1,241 @@
+{
+  "name": "Lead Follow-Up Dispatcher",
+  "meta": {
+    "description": "Runs every hour. Polls follow_up_sequences for due rows and sends Day-3 and Day-7 emails.",
+    "trigger": "Schedule (every 1 hour)",
+    "version": "1.0.0"
+  },
+  "nodes": [
+
+    {
+      "id": "fu_01",
+      "name": "Schedule: Every Hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "parameters": {
+        "rule": { "interval": [{ "field": "hours", "minutesInterval": 1 }] }
+      },
+      "_doc": {
+        "purpose": "Triggers the workflow every 60 minutes. Polls for overdue follow-ups. Low frequency keeps Supabase query count minimal while still being timely (max 60 min delay vs. scheduled send_at)."
+      }
+    },
+
+    {
+      "id": "fu_02",
+      "name": "HTTP: Fetch Due Follow-ups",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [420, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.NEXT_PUBLIC_SUPABASE_URL }}/rest/v1/follow_up_sequences?status=eq.pending&send_at=lte.{{ new Date().toISOString() }}&select=*,leads(*)&limit=50",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey",        "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        }
+      },
+      "_doc": {
+        "purpose": "Fetches all follow_up_sequences rows where status=pending AND send_at <= NOW(). Joins with leads table to get email/name/category. Limit 50 per run to avoid overloading Resend."
+      }
+    },
+
+    {
+      "id": "fu_03",
+      "name": "IF: Has Due Sequences",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, 300],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue":  "={{ $json.length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ]
+        }
+      },
+      "_doc": {
+        "purpose": "Short-circuit if no follow-ups are due. Avoids unnecessary node executions on idle hours."
+      }
+    },
+
+    {
+      "id": "fu_04",
+      "name": "Split in Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [860, 200],
+      "parameters": {
+        "batchSize": 10,
+        "options": {}
+      },
+      "_doc": {
+        "purpose": "Processes follow-ups 10 at a time to stay within Resend's rate limit (100 emails/sec on pro plan; 10/batch with 1s sleep is safe)."
+      }
+    },
+
+    {
+      "id": "fu_05",
+      "name": "Switch: Day 3 vs Day 7",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [1080, 200],
+      "parameters": {
+        "mode": "expression",
+        "output": "={{ $json.template }}",
+        "rules": {
+          "values": [
+            { "outputKey": "day3", "value": "followup_day3" },
+            { "outputKey": "day7", "value": "followup_day7" }
+          ]
+        }
+      },
+      "_doc": {
+        "purpose": "Routes to the correct email template based on the 'template' column in follow_up_sequences. day3 = check-in / value add. day7 = final reminder with urgency."
+      }
+    },
+
+    {
+      "id": "fu_06a",
+      "name": "HTTP: Send Day-3 Follow-up",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1300, 100],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.RESEND_API_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\":    \"{{ $env.EMAIL_FROM }}\",\n  \"to\":      \"{{ $json.leads.email }}\",\n  \"reply_to\":\"{{ $env.EMAIL_REPLY_TO }}\",\n  \"subject\": \"{{ $json.leads.category === 'A' ? 'Haben Sie unseren Termin gefunden? — AutomatePro' : $json.leads.category === 'B' ? 'Ihre Fragen zur KI-Automatisierung — AutomatePro' : 'Kurze Erinnerung: Ihr Automatisierungsangebot — AutomatePro' }}\",\n  \"html\":    \"<p>Hallo {{ $json.leads.first_name }},</p><p>{{ $json.leads.category === 'A' ? 'ich wollte kurz nachfragen, ob Sie bereits einen Termin über unseren Buchungslink gebucht haben. Falls nicht, hier nochmals der direkte Link: <a href=\\'\" + $env.NEXT_PUBLIC_CALENDLY_URL + \"\\'>Termin buchen</a>.' : $json.leads.category === 'B' ? 'haben Sie unsere E-Mail mit den Rückfragen erhalten? Wir freuen uns auf Ihre Antwort und können dann direkt ein Konzept für Sie erarbeiten.' : 'wollten wir Sie kurz daran erinnern, dass Ihr persönliches Automatisierungsangebot noch verfügbar ist. Haben Sie es bereits angeschaut?' }}</p><p>Herzliche Grüße,<br/>Das AutomatePro-Team</p>\",\n  \"tags\": [{\"name\": \"step\", \"value\": \"day3\"}, {\"name\": \"leadId\", \"value\": \"{{ $json.lead_id }}\"}]\n}"
+      },
+      "_doc": {
+        "purpose": "Day-3 email. Content adapts per category: A = missed appointment nudge, B = reply to clarification questions nudge, C = offer download reminder. Subject line differs per category."
+      }
+    },
+
+    {
+      "id": "fu_06b",
+      "name": "HTTP: Send Day-7 Reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1300, 340],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.RESEND_API_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\":    \"{{ $env.EMAIL_FROM }}\",\n  \"to\":      \"{{ $json.leads.email }}\",\n  \"reply_to\":\"{{ $env.EMAIL_REPLY_TO }}\",\n  \"subject\": \"Letzte Erinnerung: Automatisierungspotenzial für {{ $json.leads.company }} — AutomatePro\",\n  \"html\":    \"<p>Hallo {{ $json.leads.first_name }},</p><p>dies ist unsere letzte automatische Nachricht zu Ihrer Anfrage.</p><p>Falls der Zeitpunkt gerade nicht passt: kein Problem. Sie können sich jederzeit melden, wenn das Thema Automatisierung wieder aktuell wird.</p><p>{{ $json.leads.category === 'A' ? '<a href=\\'' + $env.NEXT_PUBLIC_CALENDLY_URL + '\\'>Termin für später buchen →</a>' : 'Schreiben Sie uns einfach: ' + $env.EMAIL_REPLY_TO }}</p><p>Herzliche Grüße,<br/>Das AutomatePro-Team</p><p style='color:#94a3b8;font-size:12px'>Sie erhalten keine weiteren automatischen Nachrichten zu dieser Anfrage.</p>\",\n  \"tags\": [{\"name\": \"step\", \"value\": \"day7\"}, {\"name\": \"leadId\", \"value\": \"{{ $json.lead_id }}\"}]\n}"
+      },
+      "_doc": {
+        "purpose": "Day-7 final reminder. Soft close — acknowledges timing, removes pressure, gives a 'resume later' path. After this email the sequence ends (no day-14 unless manually triggered)."
+      }
+    },
+
+    {
+      "id": "fu_07",
+      "name": "HTTP: Mark Sequence Sent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1520, 220],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.NEXT_PUBLIC_SUPABASE_URL }}/rest/v1/follow_up_sequences?id=eq.{{ $json.id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey",        "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Prefer",        "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"status\": \"sent\", \"sent_at\": \"{{ new Date().toISOString() }}\" }"
+      },
+      "_doc": {
+        "purpose": "Marks the follow-up row as 'sent' immediately after the email is dispatched. Prevents duplicate sends on the next hourly poll.",
+        "critical": "Must run after each email send — not in a batch at the end."
+      }
+    },
+
+    {
+      "id": "fu_08",
+      "name": "Code: Sleep Between Batches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 220],
+      "parameters": {
+        "language": "javascript",
+        "jsCode": "// Rate-limit protection: sleep 1 second between batches\nawait new Promise(r => setTimeout(r, 1000));\nreturn $input.all();"
+      },
+      "_doc": {
+        "purpose": "Adds a 1-second delay between batches of 10. Keeps Resend API calls well below rate limits. At 10 emails/batch + 1s sleep, max throughput is 600 emails/minute — safe for any plan."
+      }
+    }
+
+  ],
+
+  "connections": {
+    "Schedule: Every Hour": {
+      "main": [[ { "node": "HTTP: Fetch Due Follow-ups", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Fetch Due Follow-ups": {
+      "main": [[ { "node": "IF: Has Due Sequences", "type": "main", "index": 0 } ]]
+    },
+    "IF: Has Due Sequences": {
+      "main": [
+        [ { "node": "Split in Batches", "type": "main", "index": 0 } ],
+        []
+      ]
+    },
+    "Split in Batches": {
+      "main": [[ { "node": "Switch: Day 3 vs Day 7", "type": "main", "index": 0 } ]]
+    },
+    "Switch: Day 3 vs Day 7": {
+      "main": [
+        [ { "node": "HTTP: Send Day-3 Follow-up", "type": "main", "index": 0 } ],
+        [ { "node": "HTTP: Send Day-7 Reminder",  "type": "main", "index": 0 } ]
+      ]
+    },
+    "HTTP: Send Day-3 Follow-up": {
+      "main": [[ { "node": "HTTP: Mark Sequence Sent", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Send Day-7 Reminder": {
+      "main": [[ { "node": "HTTP: Mark Sequence Sent", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Mark Sequence Sent": {
+      "main": [[ { "node": "Code: Sleep Between Batches", "type": "main", "index": 0 } ]]
+    },
+    "Code: Sleep Between Batches": {
+      "main": [[ { "node": "Split in Batches", "type": "main", "index": 0 } ]]
+    }
+  },
+
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": false,
+    "errorWorkflow": "lead-error-handler",
+    "timezone": "Europe/Berlin"
+  }
+}

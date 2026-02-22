@@ -1,0 +1,159 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ── CSS Custom Properties ──────────────────────────────── */
+:root {
+  --bg: 248 250 252;          /* slate-50  */
+  --surface: 255 255 255;     /* white     */
+  --border: 226 232 240;      /* slate-200 */
+  --text: 15 23 42;           /* slate-900 */
+  --muted: 100 116 139;       /* slate-500 */
+  --accent: 37 99 235;        /* blue-600  */
+  --transition-theme: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+
+.dark {
+  --bg: 7 12 24;              /* deep navy */
+  --surface: 12 21 38;        /* navy      */
+  --border: 28 46 74;         /* slate-700 navy tint */
+  --text: 241 245 249;        /* slate-100 */
+  --muted: 148 163 184;       /* slate-400 */
+  --accent: 59 130 246;       /* blue-500  */
+}
+
+/* ── Base ───────────────────────────────────────────────── */
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+  html {
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    background-color: rgb(var(--bg));
+    color: rgb(var(--text));
+    transition: var(--transition-theme);
+    @apply antialiased;
+  }
+  ::selection {
+    @apply bg-brand-600 text-white;
+  }
+}
+
+/* ── Components ─────────────────────────────────────────── */
+@layer components {
+  /* Buttons */
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-3 bg-brand-600 hover:bg-brand-700 text-white font-semibold rounded-xl transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm hover:shadow-glow-blue active:scale-[0.98];
+  }
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-3 border border-brand-600/60 text-brand-600 dark:text-brand-400 hover:bg-brand-600/10 dark:hover:bg-brand-600/20 font-semibold rounded-xl transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:ring-offset-2 active:scale-[0.98];
+  }
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-2 text-slate-600 dark:text-slate-400 hover:text-brand-600 dark:hover:text-brand-400 hover:bg-brand-50 dark:hover:bg-brand-600/10 font-medium rounded-lg transition-all duration-200;
+  }
+
+  /* Forms */
+  .form-input {
+    @apply w-full px-4 py-3 border border-slate-200 dark:border-surface-border rounded-xl text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 bg-white dark:bg-surface-card focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-transparent transition-all duration-200;
+  }
+  .form-label {
+    @apply block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5;
+  }
+  .form-error {
+    @apply text-sm text-red-500 dark:text-red-400 mt-1;
+  }
+  .form-select {
+    @apply form-input appearance-none cursor-pointer;
+  }
+
+  /* Cards */
+  .card {
+    @apply bg-white dark:bg-surface-card rounded-2xl border border-slate-100 dark:border-surface-border p-6 shadow-card-light dark:shadow-card-dark transition-all duration-200;
+  }
+  .card-hover {
+    @apply card hover:border-brand-200 dark:hover:border-brand-800 hover:shadow-md dark:hover:shadow-glow-blue hover:-translate-y-0.5;
+  }
+
+  /* Section wrapper */
+  .section {
+    @apply py-20 lg:py-28;
+  }
+  .container {
+    @apply max-w-7xl mx-auto px-4 sm:px-6 lg:px-8;
+  }
+  .section-label {
+    @apply inline-flex items-center gap-2 text-xs font-semibold tracking-widest uppercase text-brand-600 dark:text-brand-400 mb-4;
+  }
+  .section-title {
+    @apply text-3xl lg:text-4xl font-bold text-slate-900 dark:text-white leading-tight;
+  }
+  .section-subtitle {
+    @apply text-lg text-slate-600 dark:text-slate-400 mt-4 max-w-2xl;
+  }
+
+  /* Gradient text */
+  .gradient-text {
+    @apply bg-gradient-to-r from-white via-blue-100 to-brand-300 bg-clip-text text-transparent;
+  }
+  .gradient-text-light {
+    @apply bg-gradient-to-r from-slate-900 to-brand-600 bg-clip-text text-transparent;
+  }
+
+  /* Nav link */
+  .nav-link {
+    @apply text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-brand-600 dark:hover:text-brand-400 transition-colors duration-150 px-1 py-0.5;
+  }
+  .nav-link-active {
+    @apply text-brand-600 dark:text-brand-400;
+  }
+
+  /* Badge */
+  .badge {
+    @apply inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold;
+  }
+  .badge-blue {
+    @apply badge bg-brand-50 dark:bg-brand-950/50 text-brand-700 dark:text-brand-300 border border-brand-100 dark:border-brand-800;
+  }
+  .badge-green {
+    @apply badge bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border border-emerald-100 dark:border-emerald-800;
+  }
+  .badge-purple {
+    @apply badge bg-purple-50 dark:bg-purple-950/30 text-purple-700 dark:text-purple-400 border border-purple-100 dark:border-purple-800;
+  }
+
+  /* Divider */
+  .divider {
+    @apply border-t border-slate-100 dark:border-surface-border;
+  }
+
+  /* Stat card */
+  .stat-card {
+    @apply flex flex-col items-center text-center p-6 rounded-2xl bg-white/60 dark:bg-white/5 border border-slate-100 dark:border-white/10 backdrop-blur-sm;
+  }
+}
+
+/* ── Utilities ──────────────────────────────────────────── */
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+  .grid-dots {
+    background-image: radial-gradient(circle, rgba(37,99,235,0.15) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+  .dark .grid-dots {
+    background-image: radial-gradient(circle, rgba(37,99,235,0.12) 1px, transparent 1px);
+  }
+  .prose-custom {
+    @apply text-slate-600 dark:text-slate-400 leading-relaxed;
+  }
+}
+
+/* ── Calendly override ──────────────────────────────────── */
+.calendly-inline-widget {
+  min-height: 650px;
+}

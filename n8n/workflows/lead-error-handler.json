@@ -1,0 +1,148 @@
+{
+  "name": "Lead Error Handler",
+  "meta": {
+    "description": "Catches failures from any lead workflow. Logs to Supabase, alerts admin, ensures no lead is silently dropped.",
+    "trigger": "Error trigger (referenced by errorWorkflow setting)",
+    "version": "1.0.0"
+  },
+  "nodes": [
+
+    {
+      "id": "err_01",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "parameters": {},
+      "_doc": {
+        "purpose": "Receives the error context from any workflow that references this workflow in its errorWorkflow setting. Contains: execution.id, error.message, error.stack, workflow.name, node.name."
+      }
+    },
+
+    {
+      "id": "err_02",
+      "name": "Code: Classify Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300],
+      "parameters": {
+        "language": "javascript",
+        "jsCode": "const errCtx      = $input.first().json;\nconst message     = errCtx.error?.message ?? 'Unknown error';\nconst nodeName    = errCtx.node?.name ?? 'Unknown node';\nconst workflowName= errCtx.workflow?.name ?? 'Unknown workflow';\nconst execId      = errCtx.execution?.id ?? 'no-id';\n\n// ── Classify by prefix set in throwing nodes ────────────\nlet type     = 'SYSTEM';\nlet severity = 'high';\nlet action   = 'alert_admin';\n\nif (message.startsWith('SECURITY:')) {\n  type = 'SECURITY'; severity = 'critical'; action = 'alert_admin_urgent';\n} else if (message.startsWith('VALIDATION:')) {\n  type = 'VALIDATION'; severity = 'low'; action = 'log_only';\n} else if (message.startsWith('CLAUDE:')) {\n  type = 'CLAUDE_API'; severity = 'medium'; action = 'retry_or_alert';\n} else if (nodeName.includes('Supabase') || nodeName.includes('HTTP: Store')) {\n  type = 'DATABASE'; severity = 'high'; action = 'alert_admin';\n} else if (nodeName.includes('Resend') || nodeName.includes('Email')) {\n  type = 'EMAIL'; severity = 'medium'; action = 'retry_or_alert';\n}\n\nreturn [{ json: {\n  type, severity, action,\n  message, nodeName, workflowName, execId,\n  occurredAt: new Date().toISOString()\n}}];"
+      },
+      "_doc": {
+        "purpose": "Classifies the error by reading the message prefix (SECURITY:, VALIDATION:, CLAUDE:) or the failing node name. Determines severity and whether to silently log or loudly alert.",
+        "classifications": {
+          "SECURITY":   "HMAC failure / signature mismatch → critical, alert immediately",
+          "VALIDATION": "Bad input data → low, log only (expected edge case)",
+          "CLAUDE_API": "Parsing failure or API error → medium, alert + consider retry",
+          "DATABASE":   "Supabase unavailable → high, alert admin",
+          "EMAIL":      "Resend failure → medium, alert + mark for manual retry",
+          "SYSTEM":     "Unclassified → high, alert admin"
+        }
+      }
+    },
+
+    {
+      "id": "err_03",
+      "name": "HTTP: Log Error to Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [640, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NEXT_PUBLIC_SUPABASE_URL }}/rest/v1/workflow_errors",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey",        "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Prefer",        "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"error_type\":    \"{{ $json.type }}\",\n  \"severity\":      \"{{ $json.severity }}\",\n  \"message\":       \"{{ $json.message.replace(/\"/g, \"'\") }}\",\n  \"node_name\":     \"{{ $json.nodeName }}\",\n  \"workflow_name\": \"{{ $json.workflowName }}\",\n  \"execution_id\":  \"{{ $json.execId }}\",\n  \"occurred_at\":   \"{{ $json.occurredAt }}\"\n}",
+        "options": { "timeout": 8000 }
+      },
+      "_doc": {
+        "purpose": "Persists every error to a workflow_errors table. Enables an admin dashboard showing error frequency, types, and trends over time."
+      }
+    },
+
+    {
+      "id": "err_04",
+      "name": "IF: Should Alert Admin",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [860, 300],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue":  "={{ $json.action }}",
+              "rightValue": "log_only",
+              "operator": { "type": "string", "operation": "notEquals" }
+            }
+          ]
+        }
+      },
+      "_doc": {
+        "purpose": "VALIDATION errors are silently logged (expected noise). All other severities trigger an admin email.",
+        "branches": {
+          "true":  "Send admin alert email",
+          "false": "Stop (log only)"
+        }
+      }
+    },
+
+    {
+      "id": "err_05",
+      "name": "HTTP: Alert Admin via Resend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1080, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.RESEND_API_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\":    \"{{ $env.EMAIL_FROM }}\",\n  \"to\":      \"{{ $env.EMAIL_REPLY_TO }}\",\n  \"subject\": \"{{ $json.severity === 'critical' ? '🚨 KRITISCH' : $json.severity === 'high' ? '⚠️ Fehler' : 'ℹ️ Warnung' }}: {{ $json.type }} in {{ $json.workflowName }}\",\n  \"html\":    \"<h2 style='color:{{ $json.severity === 'critical' ? '#dc2626' : $json.severity === 'high' ? '#d97706' : '#2563eb' }}'>{{ $json.type }} Fehler</h2><table style='border-collapse:collapse;width:100%;font-family:monospace'><tr><td style='padding:6px 10px;border:1px solid #e2e8f0;font-weight:600'>Schweregrad</td><td style='padding:6px 10px;border:1px solid #e2e8f0'>{{ $json.severity.toUpperCase() }}</td></tr><tr><td style='padding:6px 10px;border:1px solid #e2e8f0;font-weight:600'>Workflow</td><td style='padding:6px 10px;border:1px solid #e2e8f0'>{{ $json.workflowName }}</td></tr><tr><td style='padding:6px 10px;border:1px solid #e2e8f0;font-weight:600'>Node</td><td style='padding:6px 10px;border:1px solid #e2e8f0'>{{ $json.nodeName }}</td></tr><tr><td style='padding:6px 10px;border:1px solid #e2e8f0;font-weight:600'>Fehlermeldung</td><td style='padding:6px 10px;border:1px solid #e2e8f0;color:#dc2626'>{{ $json.message }}</td></tr><tr><td style='padding:6px 10px;border:1px solid #e2e8f0;font-weight:600'>Execution ID</td><td style='padding:6px 10px;border:1px solid #e2e8f0'>{{ $json.execId }}</td></tr><tr><td style='padding:6px 10px;border:1px solid #e2e8f0;font-weight:600'>Zeitpunkt</td><td style='padding:6px 10px;border:1px solid #e2e8f0'>{{ $json.occurredAt }}</td></tr></table><p><a href='{{ $env.N8N_HOST ?? 'http://localhost:5678' }}/executions/{{ $json.execId }}'>→ Execution in n8n öffnen</a></p>\"\n}"
+      },
+      "_doc": {
+        "purpose": "Sends a formatted admin alert email with full context: severity colour-coded in subject, workflow/node names, error message, and a direct link to the n8n execution log."
+      }
+    }
+
+  ],
+
+  "connections": {
+    "Error Trigger": {
+      "main": [[ { "node": "Code: Classify Error", "type": "main", "index": 0 } ]]
+    },
+    "Code: Classify Error": {
+      "main": [[ { "node": "HTTP: Log Error to Supabase", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Log Error to Supabase": {
+      "main": [[ { "node": "IF: Should Alert Admin", "type": "main", "index": 0 } ]]
+    },
+    "IF: Should Alert Admin": {
+      "main": [
+        [ { "node": "HTTP: Alert Admin via Resend", "type": "main", "index": 0 } ],
+        []
+      ]
+    }
+  },
+
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin"
+  }
+}

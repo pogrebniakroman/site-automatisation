@@ -1,0 +1,548 @@
+{
+  "name": "Lead Automation — Main Pipeline",
+  "meta": {
+    "description": "Full lead-to-action pipeline: validate → score with Claude → branch A/B/C → CRM tag → schedule follow-ups",
+    "version": "2.0.0",
+    "n8nVersion": ">=1.30.0"
+  },
+  "nodes": [
+
+    {
+      "id": "node_01",
+      "name": "Webhook: Receive Lead",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 400],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-capture",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true,
+          "ignoreBots": true
+        }
+      },
+      "_doc": {
+        "purpose": "Entry point. Receives HMAC-signed POST from Next.js /api/leads. rawBody=true is required for HMAC verification. ignoreBots rejects known crawler user-agents.",
+        "expects": {
+          "headers": {
+            "x-webhook-signature": "sha256=<HMAC-SHA256 hex of body>",
+            "content-type": "application/json"
+          },
+          "body": {
+            "leadId": "uuid",
+            "lead": { "firstName": "string", "lastName": "string", "email": "string", "company": "string", "industry": "string", "companySize": "string", "automationGoal": "string", "currentPainPoints": "string", "phone": "string|undefined", "budget": "string|undefined", "timeline": "string|undefined" },
+            "timestamp": "ISO-8601",
+            "source": "string"
+          }
+        }
+      }
+    },
+
+    {
+      "id": "node_02",
+      "name": "Code: Verify HMAC Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 400],
+      "parameters": {
+        "language": "javascript",
+        "jsCode": "const crypto = require('crypto');\n\n// ── 1. Extract raw body and signature ──────────────────\nconst rawBody  = $input.first().json.rawBody;\nconst headers  = $input.first().json.headers ?? {};\nconst signature = headers['x-webhook-signature'] ?? '';\n\nif (!rawBody || !signature) {\n  throw new Error('SECURITY: Missing body or signature header');\n}\n\n// ── 2. Re-compute expected HMAC ─────────────────────────\nconst secret   = $env.N8N_WEBHOOK_SECRET;\nconst expected = 'sha256=' + crypto\n  .createHmac('sha256', secret)\n  .update(rawBody, 'utf8')\n  .digest('hex');\n\n// ── 3. Constant-time comparison (prevents timing attacks) ─\nconst sigBuf  = Buffer.from(signature);\nconst expBuf  = Buffer.from(expected);\nif (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {\n  throw new Error('SECURITY: Invalid HMAC signature — request rejected');\n}\n\n// ── 4. Parse and return body ────────────────────────────\nconst body = JSON.parse(rawBody);\nconst { leadId, lead, timestamp, source } = body;\n\nif (!leadId || !lead?.email || !lead?.company) {\n  throw new Error('VALIDATION: Missing required fields (leadId, email, company)');\n}\n\nreturn [{ json: { leadId, lead, timestamp, source, verified: true } }];"
+      },
+      "_doc": {
+        "purpose": "Security gate. Verifies the HMAC-SHA256 signature created by Next.js before any data is processed. Uses crypto.timingSafeEqual to prevent timing-based signature forging.",
+        "onError": "Throw → caught by Error Handler workflow. Lead is never stored if this fails."
+      }
+    },
+
+    {
+      "id": "node_03",
+      "name": "Code: Validate Schema",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [640, 400],
+      "parameters": {
+        "language": "javascript",
+        "jsCode": "const { leadId, lead } = $input.first().json;\n\n// ── Required field validation ───────────────────────────\nconst REQUIRED = ['firstName', 'lastName', 'email', 'company', 'industry', 'companySize', 'automationGoal'];\nconst missing  = REQUIRED.filter(f => !lead[f]?.toString().trim());\nif (missing.length) {\n  throw new Error(`VALIDATION: Missing required fields: ${missing.join(', ')}`);\n}\n\n// ── Email format ────────────────────────────────────────\nconst emailRe = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\nif (!emailRe.test(lead.email)) {\n  throw new Error(`VALIDATION: Invalid email format: ${lead.email}`);\n}\n\n// ── String length guards (prevent prompt injection) ─────\nconst MAX_LENGTHS = {\n  firstName: 100, lastName: 100, company: 200,\n  automationGoal: 2000, currentPainPoints: 2000\n};\nfor (const [field, maxLen] of Object.entries(MAX_LENGTHS)) {\n  if (lead[field] && lead[field].length > maxLen) {\n    lead[field] = lead[field].slice(0, maxLen) + '...';\n  }\n}\n\n// ── Sanitize for prompt injection ─────────────────────── \nconst sanitize = (s) => (s ?? '').replace(/[<>\"'`]/g, ' ').trim();\nconst safeFields = ['automationGoal', 'currentPainPoints', 'company'];\nfor (const f of safeFields) {\n  if (lead[f]) lead[f] = sanitize(lead[f]);\n}\n\n// ── Normalise companySize ───────────────────────────────\nconst VALID_SIZES = ['1-10','11-50','51-200','201-500','500+'];\nif (!VALID_SIZES.includes(lead.companySize)) lead.companySize = '1-10';\n\nreturn [{ json: { leadId, lead, validated: true } }];"
+      },
+      "_doc": {
+        "purpose": "Second validation layer. Checks required fields, email format, string lengths, and sanitizes user input to prevent prompt injection into the Claude API call.",
+        "sanitization": "Strips HTML/script metacharacters before values reach the AI prompt."
+      }
+    },
+
+    {
+      "id": "node_04",
+      "name": "HTTP: Store Lead in Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [860, 400],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.NEXT_PUBLIC_SUPABASE_URL }}/rest/v1/leads?id=eq.{{ $json.leadId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey",        "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Prefer",        "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "status",     "value": "analyzing" },
+            { "name": "source",     "value": "={{ $json.lead.source ?? 'website' }}" },
+            { "name": "received_at","value": "={{ new Date().toISOString() }}" }
+          ]
+        },
+        "options": {
+          "timeout": 10000,
+          "retry": { "enabled": true, "maxTries": 3, "waitBetweenTries": 1000 }
+        }
+      },
+      "_doc": {
+        "purpose": "Marks the lead as 'analyzing' in the DB immediately after validation so the frontend/admin can track progress in real time.",
+        "note": "The lead record was already created by Next.js /api/leads. This node only updates the status."
+      }
+    },
+
+    {
+      "id": "node_05",
+      "name": "Code: Rate-Limit Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 400],
+      "parameters": {
+        "language": "javascript",
+        "jsCode": "// ── Per-email rate limiting via Supabase lookup ─────────\n// Prevents the same email from triggering Claude analysis more than\n// once per hour (avoids API cost abuse and duplicate processing).\n\nconst { leadId, lead } = $input.first().json;\nconst email = lead.email.toLowerCase();\n\n// Fetch recent leads from same email in last 60 minutes\nconst supabaseUrl    = $env.NEXT_PUBLIC_SUPABASE_URL;\nconst supabaseKey    = $env.SUPABASE_SERVICE_ROLE_KEY;\nconst oneHourAgo     = new Date(Date.now() - 60 * 60 * 1000).toISOString();\n\nconst res = await $http.request({\n  method: 'GET',\n  url: `${supabaseUrl}/rest/v1/leads?email=eq.${encodeURIComponent(email)}&created_at=gte.${oneHourAgo}&select=id`,\n  headers: {\n    apikey: supabaseKey,\n    Authorization: `Bearer ${supabaseKey}`\n  }\n});\n\nconst recentCount = (res ?? []).length;\n\nif (recentCount > 1) {\n  // Soft-reject: mark as duplicate, do NOT throw (so webhook still 200s)\n  return [{ json: { leadId, lead, rateLimited: true, skipProcessing: true } }];\n}\n\nreturn [{ json: { leadId, lead, rateLimited: false, skipProcessing: false } }];"
+      },
+      "_doc": {
+        "purpose": "Lightweight per-email rate limiter. Queries Supabase to see if this email submitted in the last 60 min. If yes, sets skipProcessing=true to bypass Claude (avoids double-billing).",
+        "cost": "1 Supabase read per webhook execution."
+      }
+    },
+
+    {
+      "id": "node_05b",
+      "name": "IF: Skip if Rate-Limited",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1300, 400],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false },
+          "conditions": [
+            {
+              "leftValue":  "={{ $json.skipProcessing }}",
+              "rightValue": false,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "_doc": {
+        "purpose": "Gate node. If skipProcessing=true, branches to the 'Respond Already Received' terminal node. Otherwise continues to Claude analysis.",
+        "branches": {
+          "true":  "Continue to Claude",
+          "false": "Send duplicate-detection response"
+        }
+      }
+    },
+
+    {
+      "id": "node_05c",
+      "name": "Respond: Already Received",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1520, 600],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"status\": \"duplicate\", \"message\": \"We already received your request. Please wait before submitting again.\" }",
+        "options": { "responseCode": 429 }
+      },
+      "_doc": {
+        "purpose": "Returns HTTP 429 to the caller for duplicate submissions within the rate-limit window."
+      }
+    },
+
+    {
+      "id": "node_06",
+      "name": "HTTP: Claude — Score Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1520, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key",          "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version",  "value": "2023-06-01" },
+            { "name": "content-type",       "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-opus-4-6\",\n  \"max_tokens\": 1500,\n  \"thinking\": { \"type\": \"adaptive\" },\n  \"output_config\": { \"effort\": \"medium\" },\n  \"system\": \"You are a senior business development analyst at a German AI automation agency. Your task is to score inbound B2B leads.\\n\\nScoring criteria:\\n- A-Lead: Score 75–100. Clear budget (€5k+), decision-maker, urgent timeline (<3 months), specific automation goal, company size 10+. Requires immediate personal follow-up.\\n- B-Lead: Score 40–74. Some qualification gaps. Medium budget, unclear timeline, or smaller company. Needs nurturing and clarification.\\n- C-Lead: Score 0–39. Early-stage interest only. No budget, no decision authority, or vague goal. Auto-nurture sequence appropriate.\\n\\nAlways respond with ONLY a valid JSON object. No markdown, no code fences, no explanation outside the JSON.\",\n  \"messages\": [{\n    \"role\": \"user\",\n    \"content\": \"Score this lead:\\n\\nCompany: {{ $json.lead.company }}\\nIndustry: {{ $json.lead.industry }}\\nSize: {{ $json.lead.companySize }} employees\\nAutomation Goal: {{ $json.lead.automationGoal }}\\nPain Points: {{ $json.lead.currentPainPoints }}\\nBudget Indication: {{ $json.lead.budget ?? 'Not stated' }}\\nTimeline: {{ $json.lead.timeline ?? 'Not stated' }}\\n\\nReturn this exact JSON structure:\\n{\\n  \\\"category\\\": \\\"A|B|C\\\",\\n  \\\"score\\\": 0-100,\\n  \\\"reasoning\\\": \\\"2-3 sentences\\\",\\n  \\\"strengths\\\": [\\\"string\\\"],\\n  \\\"concerns\\\": [\\\"string\\\"],\\n  \\\"recommendedServices\\\": [\\\"service name\\\"],\\n  \\\"estimatedProjectValue\\\": \\\"€X,000 - €Y,000\\\",\\n  \\\"urgency\\\": \\\"low|medium|high\\\",\\n  \\\"followUpStrategy\\\": \\\"one sentence\\\",\\n  \\\"clarificationQuestions\\\": [\\\"question for B-leads\\\"]\\n}\"\n  }]\n}",
+        "options": {
+          "timeout": 50000,
+          "retry": { "enabled": true, "maxTries": 2, "waitBetweenTries": 3000 }
+        }
+      },
+      "_doc": {
+        "purpose": "Calls Claude Opus 4.6 with adaptive thinking to score and categorize the lead. Uses output_config.effort=medium for cost/quality balance. Returns structured JSON.",
+        "model": "claude-opus-4-6",
+        "avgLatency": "5-15 seconds",
+        "cost": "~$0.02–0.08 per lead"
+      }
+    },
+
+    {
+      "id": "node_07",
+      "name": "Code: Parse Claude Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 300],
+      "parameters": {
+        "language": "javascript",
+        "jsCode": "const claudeResponse = $input.first().json;\n\n// ── 1. Find the text block (skip thinking blocks) ──────\nconst content = claudeResponse.content ?? [];\nconst textBlock = content.find(b => b.type === 'text');\n\nif (!textBlock?.text) {\n  throw new Error('CLAUDE: No text block in response. Content: ' + JSON.stringify(content).slice(0, 300));\n}\n\n// ── 2. Parse JSON (strip markdown fences if present) ───\nlet raw = textBlock.text.trim();\nraw = raw.replace(/^```(?:json)?\\s*/i, '').replace(/```\\s*$/, '').trim();\n\nlet analysis;\ntry {\n  analysis = JSON.parse(raw);\n} catch (e) {\n  throw new Error('CLAUDE: JSON parse failed. Raw: ' + raw.slice(0, 300));\n}\n\n// ── 3. Validate required fields ─────────────────────────\nif (!['A','B','C'].includes(analysis.category)) {\n  throw new Error(`CLAUDE: Invalid category \"${analysis.category}\". Must be A, B, or C.`);\n}\nif (typeof analysis.score !== 'number' || analysis.score < 0 || analysis.score > 100) {\n  analysis.score = analysis.category === 'A' ? 80 : analysis.category === 'B' ? 55 : 20;\n}\n\n// ── 4. Merge with lead context ──────────────────────────\nconst { leadId, lead } = $node['Code: Validate Schema'].json;\n\nreturn [{ json: { leadId, lead, analysis } }];"
+      },
+      "_doc": {
+        "purpose": "Parses the Claude response, skipping thinking blocks. Strips markdown fences, validates the category field, and falls back to a default score if numeric validation fails."
+      }
+    },
+
+    {
+      "id": "node_08",
+      "name": "HTTP: Save Analysis to Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1960, 300],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.NEXT_PUBLIC_SUPABASE_URL }}/rest/v1/leads?id=eq.{{ $json.leadId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey",        "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Prefer",        "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category\":             \"{{ $json.analysis.category }}\",\n  \"score\":                {{ $json.analysis.score }},\n  \"analysis_reasoning\":   \"{{ $json.analysis.reasoning?.replace(/\"/g, \"'\") }}\",\n  \"analysis_strengths\":   {{ JSON.stringify($json.analysis.strengths ?? []) }},\n  \"analysis_concerns\":    {{ JSON.stringify($json.analysis.concerns ?? []) }},\n  \"recommended_services\": {{ JSON.stringify($json.analysis.recommendedServices ?? []) }},\n  \"estimated_value\":      \"{{ $json.analysis.estimatedProjectValue }}\",\n  \"urgency\":              \"{{ $json.analysis.urgency }}\",\n  \"follow_up_strategy\":   \"{{ $json.analysis.followUpStrategy?.replace(/\"/g, \"'\") }}\",\n  \"clarification_questions\": {{ JSON.stringify($json.analysis.clarificationQuestions ?? []) }},\n  \"status\":               \"analyzed\",\n  \"analyzed_at\":          \"{{ new Date().toISOString() }}\"\n}",
+        "options": { "timeout": 10000 }
+      },
+      "_doc": {
+        "purpose": "Persists the full Claude analysis JSON into the leads table. All downstream nodes can read this from DB if needed."
+      }
+    },
+
+    {
+      "id": "node_09",
+      "name": "Switch: Route by Category",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [2180, 300],
+      "parameters": {
+        "mode": "expression",
+        "output": "={{ $json.analysis.category }}",
+        "rules": {
+          "values": [
+            { "outputKey": "A", "value": "A" },
+            { "outputKey": "B", "value": "B" },
+            { "outputKey": "C", "value": "C" }
+          ]
+        },
+        "fallbackOutput": "none"
+      },
+      "_doc": {
+        "purpose": "Three-way branch based on Claude's category. Each output connects to a completely different action sequence. No default output — if category is invalid the workflow errors out at Parse Claude Response before reaching here.",
+        "outputs": {
+          "A": "Premium lead → Calendly invite + admin Slack alert",
+          "B": "Mid-tier lead → Clarification email with specific questions",
+          "C": "Nurture lead → Auto PDF offer + drip sequence"
+        }
+      }
+    },
+
+    {
+      "id": "node_10a",
+      "name": "HTTP: Send Calendly Email (A-Lead)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2400, 100],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.RESEND_API_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\":    \"{{ $env.EMAIL_FROM }}\",\n  \"to\":      \"{{ $json.lead.email }}\",\n  \"reply_to\":\"{{ $env.EMAIL_REPLY_TO }}\",\n  \"subject\": \"Ihr persönlicher Beratungstermin — AutomatePro\",\n  \"html\":    \"<p>Sehr geehrte/r {{ $json.lead.firstName }} {{ $json.lead.lastName }},</p><p>vielen Dank für Ihre Anfrage. Auf Basis Ihrer Angaben zu <strong>{{ $json.lead.company }}</strong> sehen wir erhebliches Automatisierungspotenzial und möchten dieses persönlich mit Ihnen besprechen.</p><p>Bitte buchen Sie direkt einen 30-Minuten-Termin mit unserem Experten-Team:</p><p style='text-align:center'><a href='{{ $env.NEXT_PUBLIC_CALENDLY_URL }}' style='background:#2563eb;color:#fff;padding:14px 28px;border-radius:8px;text-decoration:none;font-weight:600;display:inline-block'>Termin jetzt buchen →</a></p><p>Wir freuen uns auf das Gespräch.</p><p>Mit freundlichen Grüßen,<br/>Das AutomatePro-Team</p>\",\n  \"tags\": [{\"name\": \"category\", \"value\": \"A\"}, {\"name\": \"leadId\", \"value\": \"{{ $json.leadId }}\"}]\n}",
+        "options": { "timeout": 15000 }
+      },
+      "_doc": {
+        "purpose": "A-Lead action: Send a premium, personalised email with direct Calendly booking link. No PDF — the goal is a live discovery call, not a self-serve offer.",
+        "tone": "Personal, executive-level, urgent"
+      }
+    },
+
+    {
+      "id": "node_10a2",
+      "name": "HTTP: Notify Admin — A-Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2400, 240],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.RESEND_API_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\":    \"{{ $env.EMAIL_FROM }}\",\n  \"to\":      \"{{ $env.EMAIL_REPLY_TO }}\",\n  \"subject\": \"🔥 A-Lead eingetroffen: {{ $json.lead.company }} (Score {{ $json.analysis.score }})\",\n  \"html\":    \"<h2>Neuer A-Lead — Sofort handeln!</h2><table style='border-collapse:collapse;width:100%'><tr><td style='padding:8px;border:1px solid #e2e8f0;font-weight:600'>Unternehmen</td><td style='padding:8px;border:1px solid #e2e8f0'>{{ $json.lead.company }}</td></tr><tr><td style='padding:8px;border:1px solid #e2e8f0;font-weight:600'>Kontakt</td><td style='padding:8px;border:1px solid #e2e8f0'>{{ $json.lead.firstName }} {{ $json.lead.lastName }} — {{ $json.lead.email }} — {{ $json.lead.phone ?? 'keine Telefon' }}</td></tr><tr><td style='padding:8px;border:1px solid #e2e8f0;font-weight:600'>Branche</td><td style='padding:8px;border:1px solid #e2e8f0'>{{ $json.lead.industry }}, {{ $json.lead.companySize }} Mitarbeiter</td></tr><tr><td style='padding:8px;border:1px solid #e2e8f0;font-weight:600'>Score</td><td style='padding:8px;border:1px solid #e2e8f0;color:#16a34a;font-weight:700'>{{ $json.analysis.score }}/100 | Urgency: {{ $json.analysis.urgency }}</td></tr><tr><td style='padding:8px;border:1px solid #e2e8f0;font-weight:600'>Geschätzter Wert</td><td style='padding:8px;border:1px solid #e2e8f0'>{{ $json.analysis.estimatedProjectValue }}</td></tr><tr><td style='padding:8px;border:1px solid #e2e8f0;font-weight:600'>KI-Begründung</td><td style='padding:8px;border:1px solid #e2e8f0'>{{ $json.analysis.reasoning }}</td></tr><tr><td style='padding:8px;border:1px solid #e2e8f0;font-weight:600'>Nächster Schritt</td><td style='padding:8px;border:1px solid #e2e8f0'>{{ $json.analysis.followUpStrategy }}</td></tr></table><p>Calendly-Link wurde bereits an den Lead gesendet.</p>\"\n}"
+      },
+      "_doc": {
+        "purpose": "Immediately alerts the sales team with full lead details, Claude's reasoning, and recommended next steps. Uses high-priority subject line with fire emoji for inbox visibility."
+      }
+    },
+
+    {
+      "id": "node_10b",
+      "name": "HTTP: Send Clarification Email (B-Lead)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2400, 420],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.RESEND_API_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\":    \"{{ $env.EMAIL_FROM }}\",\n  \"to\":      \"{{ $json.lead.email }}\",\n  \"reply_to\":\"{{ $env.EMAIL_REPLY_TO }}\",\n  \"subject\": \"Kurze Rückfrage zu Ihrer Anfrage — AutomatePro\",\n  \"html\":    \"<p>Hallo {{ $json.lead.firstName }},</p><p>vielen Dank für Ihr Interesse an KI-Automatisierung für <strong>{{ $json.lead.company }}</strong>.</p><p>Damit wir Ihnen ein wirklich passendes Konzept erstellen können, haben wir noch ein paar kurze Fragen:</p><ol>{{ $json.analysis.clarificationQuestions?.map(q => `<li style='margin-bottom:8px'>${q}</li>`).join('') ?? '<li>Was sind Ihre wichtigsten Prozesse, die Sie automatisieren möchten?</li><li>Haben Sie ein ungefähres Budget und einen Zeithorizont?</li>' }}</ol><p>Sie können einfach auf diese E-Mail antworten — kein Formular, kein Aufwand.</p><p>Alternativ buchen Sie direkt ein kurzes Gespräch:</p><p><a href='{{ $env.NEXT_PUBLIC_CALENDLY_URL }}'>→ 15-Minuten-Gespräch buchen</a></p><p>Herzliche Grüße,<br/>{{ $env.EMAIL_SENDER_NAME ?? 'Das AutomatePro-Team' }}</p>\",\n  \"tags\": [{\"name\": \"category\", \"value\": \"B\"}, {\"name\": \"leadId\", \"value\": \"{{ $json.leadId }}\"}]\n}"
+      },
+      "_doc": {
+        "purpose": "B-Lead action: Ask 2-3 targeted clarification questions generated by Claude. The goal is to move this lead to A-status through a direct email reply or a call booking. Softer tone than A-lead email.",
+        "clarificationQuestions": "Pulled from Claude's analysis.clarificationQuestions array — personalised per lead."
+      }
+    },
+
+    {
+      "id": "node_10c1",
+      "name": "HTTP: Generate PDF Offer (C-Lead)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2400, 620],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NEXT_PUBLIC_APP_URL }}/api/pdf",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key",    "value": "={{ $env.APP_SECRET_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"leadId\": \"{{ $json.leadId }}\", \"analysis\": {{ JSON.stringify($json.analysis) }} }",
+        "options": { "timeout": 65000 }
+      },
+      "_doc": {
+        "purpose": "C-Lead action: Auto-generate a PDF offer using Puppeteer via the Next.js /api/pdf route. The PDF is uploaded to Supabase Storage and a signed URL is returned.",
+        "returns": "{ pdfUrl: string }"
+      }
+    },
+
+    {
+      "id": "node_10c2",
+      "name": "HTTP: Send PDF Offer Email (C-Lead)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2620, 620],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.RESEND_API_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"from\":    \"{{ $env.EMAIL_FROM }}\",\n  \"to\":      \"{{ $json.lead.email }}\",\n  \"reply_to\":\"{{ $env.EMAIL_REPLY_TO }}\",\n  \"subject\": \"Ihr KI-Automatisierungsangebot ist bereit — AutomatePro\",\n  \"html\":    \"<p>Hallo {{ $node['Code: Parse Claude Response'].json.lead.firstName }},</p><p>vielen Dank für Ihre Anfrage. Wir haben auf Basis Ihrer Angaben ein erstes Automatisierungskonzept für <strong>{{ $node['Code: Parse Claude Response'].json.lead.company }}</strong> erstellt.</p><p style='text-align:center'><a href='{{ $json.pdfUrl }}' style='background:#2563eb;color:#fff;padding:14px 28px;border-radius:8px;text-decoration:none;font-weight:600;display:inline-block'>Angebot herunterladen (PDF) →</a></p><p>Das Angebot enthält:</p><ul>{{ $node['Code: Parse Claude Response'].json.analysis.recommendedServices?.map(s => `<li>${s}</li>`).join('') }}</ul><p>Bei Fragen stehen wir jederzeit zur Verfügung.</p><p>Herzliche Grüße,<br/>Das AutomatePro-Team</p>\",\n  \"tags\": [{\"name\": \"category\", \"value\": \"C\"}, {\"name\": \"leadId\", \"value\": \"{{ $node['Code: Parse Claude Response'].json.leadId }}\"}]\n}"
+      },
+      "_doc": {
+        "purpose": "Sends the generated PDF to the C-lead with a personalised email. The PDF download link is signed and time-limited (7 days)."
+      }
+    },
+
+    {
+      "id": "node_11",
+      "name": "HTTP: Tag Lead in CRM (Supabase)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2840, 350],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.NEXT_PUBLIC_SUPABASE_URL }}/rest/v1/leads?id=eq.{{ $node['Code: Parse Claude Response'].json.leadId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey",        "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Prefer",        "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"status\": \"contacted\",\n  \"crm_tags\": {{ JSON.stringify([\n    $node['Code: Parse Claude Response'].json.analysis.category + '-Lead',\n    $node['Code: Parse Claude Response'].json.lead.industry,\n    $node['Code: Parse Claude Response'].json.lead.companySize + ' Mitarbeiter',\n    'urgency:' + $node['Code: Parse Claude Response'].json.analysis.urgency,\n    'score:' + $node['Code: Parse Claude Response'].json.analysis.score\n  ]) }},\n  \"contacted_at\": \"{{ new Date().toISOString() }}\"\n}"
+      },
+      "_doc": {
+        "purpose": "Tags the lead in Supabase with: category, industry, company size, urgency level, and score. These tags power dashboard filters and follow-up logic.",
+        "tags_format": ["A-Lead", "Handwerk", "11-50 Mitarbeiter", "urgency:high", "score:87"]
+      }
+    },
+
+    {
+      "id": "node_12",
+      "name": "HTTP: Schedule Follow-ups in DB",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [3060, 350],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NEXT_PUBLIC_SUPABASE_URL }}/rest/v1/follow_up_sequences",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey",        "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Prefer",        "value": "return=minimal" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "=[\n  {\n    \"lead_id\":     \"{{ $node['Code: Parse Claude Response'].json.leadId }}\",\n    \"category\":    \"{{ $node['Code: Parse Claude Response'].json.analysis.category }}\",\n    \"step\":        1,\n    \"send_at\":     \"{{ new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString() }}\",\n    \"template\":    \"followup_day3\",\n    \"status\":      \"pending\"\n  },\n  {\n    \"lead_id\":     \"{{ $node['Code: Parse Claude Response'].json.leadId }}\",\n    \"category\":    \"{{ $node['Code: Parse Claude Response'].json.analysis.category }}\",\n    \"step\":        2,\n    \"send_at\":     \"{{ new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString() }}\",\n    \"template\":    \"followup_day7\",\n    \"status\":      \"pending\"\n  }\n]",
+        "options": { "timeout": 10000 }
+      },
+      "_doc": {
+        "purpose": "Inserts two follow-up records into the follow_up_sequences table: Day 3 and Day 7. The 'Lead Follow-Up Dispatcher' workflow (runs every hour via Schedule trigger) polls this table and sends the emails when send_at <= NOW().",
+        "why_not_wait_node": "n8n Wait node keeps the execution alive (memory cost). Storing to DB + separate poller is more reliable for multi-day delays and survives restarts."
+      }
+    },
+
+    {
+      "id": "node_13",
+      "name": "Respond: Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [3280, 350],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"success\": true,\n  \"leadId\":   \"{{ $node['Code: Parse Claude Response'].json.leadId }}\",\n  \"category\": \"{{ $node['Code: Parse Claude Response'].json.analysis.category }}\",\n  \"score\":    {{ $node['Code: Parse Claude Response'].json.analysis.score }}\n}",
+        "options": { "responseCode": 200 }
+      },
+      "_doc": {
+        "purpose": "Final node. Sends HTTP 200 back to Next.js with the lead category and score for real-time UI feedback."
+      }
+    }
+
+  ],
+
+  "connections": {
+    "Webhook: Receive Lead": {
+      "main": [[ { "node": "Code: Verify HMAC Signature", "type": "main", "index": 0 } ]]
+    },
+    "Code: Verify HMAC Signature": {
+      "main": [[ { "node": "Code: Validate Schema", "type": "main", "index": 0 } ]]
+    },
+    "Code: Validate Schema": {
+      "main": [[ { "node": "HTTP: Store Lead in Supabase", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Store Lead in Supabase": {
+      "main": [[ { "node": "Code: Rate-Limit Check", "type": "main", "index": 0 } ]]
+    },
+    "Code: Rate-Limit Check": {
+      "main": [[ { "node": "IF: Skip if Rate-Limited", "type": "main", "index": 0 } ]]
+    },
+    "IF: Skip if Rate-Limited": {
+      "main": [
+        [ { "node": "HTTP: Claude — Score Lead",       "type": "main", "index": 0 } ],
+        [ { "node": "Respond: Already Received",       "type": "main", "index": 0 } ]
+      ]
+    },
+    "HTTP: Claude — Score Lead": {
+      "main": [[ { "node": "Code: Parse Claude Response", "type": "main", "index": 0 } ]]
+    },
+    "Code: Parse Claude Response": {
+      "main": [[ { "node": "HTTP: Save Analysis to Supabase", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Save Analysis to Supabase": {
+      "main": [[ { "node": "Switch: Route by Category", "type": "main", "index": 0 } ]]
+    },
+    "Switch: Route by Category": {
+      "main": [
+        [ { "node": "HTTP: Send Calendly Email (A-Lead)",     "type": "main", "index": 0 } ],
+        [ { "node": "HTTP: Send Clarification Email (B-Lead)","type": "main", "index": 0 } ],
+        [ { "node": "HTTP: Generate PDF Offer (C-Lead)",      "type": "main", "index": 0 } ]
+      ]
+    },
+    "HTTP: Send Calendly Email (A-Lead)": {
+      "main": [[ { "node": "HTTP: Notify Admin — A-Lead", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Notify Admin — A-Lead": {
+      "main": [[ { "node": "HTTP: Tag Lead in CRM (Supabase)", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Send Clarification Email (B-Lead)": {
+      "main": [[ { "node": "HTTP: Tag Lead in CRM (Supabase)", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Generate PDF Offer (C-Lead)": {
+      "main": [[ { "node": "HTTP: Send PDF Offer Email (C-Lead)", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Send PDF Offer Email (C-Lead)": {
+      "main": [[ { "node": "HTTP: Tag Lead in CRM (Supabase)", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Tag Lead in CRM (Supabase)": {
+      "main": [[ { "node": "HTTP: Schedule Follow-ups in DB", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Schedule Follow-ups in DB": {
+      "main": [[ { "node": "Respond: Success", "type": "main", "index": 0 } ]]
+    }
+  },
+
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "lead-error-handler",
+    "timezone": "Europe/Berlin"
+  }
+}
